@@ -1,5 +1,12 @@
 const crypto = require('crypto');
 const { query } = require('./db');
+const {
+  documentoVigente,
+  leerFirma,
+  registrarActa,
+  actaClientesPorTelefono,
+  exigirActaClientes,
+} = require('./domainLegal');
 const { requireAdmin } = require('./authz');
 const { normalizarTelefonoE164, nombrePila } = require('./telefono');
 const { calcularAlumnosConDeuda } = require('./domainDeudas');
@@ -867,6 +874,14 @@ function mountDomainFamilia(app) {
       if (!enlace) {
         return res.status(404).json({ error: 'Enlace no válido' });
       }
+      try {
+        await exigirActaClientes(enlace.telefono_e164);
+      } catch (error) {
+        if (error.status) {
+          return res.status(error.status).json({ error: error.message, pendiente: true });
+        }
+        throw error;
+      }
       await query(
         `UPDATE public.familia_enlaces SET last_used_at = now() WHERE id = $1`,
         [enlace.id]
@@ -906,6 +921,14 @@ function mountDomainFamilia(app) {
       if (!enlace) {
         return res.status(404).json({ error: 'Enlace no válido' });
       }
+      try {
+        await exigirActaClientes(enlace.telefono_e164);
+      } catch (error) {
+        if (error.status) {
+          return res.status(error.status).json({ error: error.message, pendiente: true });
+        }
+        throw error;
+      }
       const alumnos = await pagosPorTelefono(
         enlace.telefono_e164,
         enlace.meses_pago
@@ -924,6 +947,64 @@ function mountDomainFamilia(app) {
     }
   });
 
+  app.get('/api/familia/:token/legal', async (req, res) => {
+    try {
+      const token = String(req.params.token || '');
+      if (!/^[A-Za-z0-9_-]{20,100}$/.test(token)) {
+        return res.status(404).json({ error: 'Enlace no válido' });
+      }
+      const enlace =
+        (await enlacePublicoPorToken(token, 'horario')) ||
+        (await enlacePublicoPorToken(token, 'pago'));
+      if (!enlace) return res.status(404).json({ error: 'Enlace no válido' });
+      const doc = await documentoVigente('clientes');
+      const acta = await actaClientesPorTelefono(enlace.telefono_e164);
+      const pendiente = !acta || acta.version !== doc.version;
+      res.json({
+        pendiente,
+        clausula: pendiente
+          ? { clave: doc.clave, version: doc.version, titulo: doc.titulo, cuerpo: doc.cuerpo }
+          : null,
+        acta: pendiente ? null : acta,
+      });
+    } catch (error) {
+      console.error('[familia] legal get', error);
+      res.status(500).json({ error: 'No se pudo cargar la cláusula' });
+    }
+  });
+
+  app.post('/api/familia/:token/legal', async (req, res) => {
+    try {
+      const token = String(req.params.token || '');
+      if (!/^[A-Za-z0-9_-]{20,100}$/.test(token)) {
+        return res.status(404).json({ error: 'Enlace no válido' });
+      }
+      const enlace =
+        (await enlacePublicoPorToken(token, 'horario')) ||
+        (await enlacePublicoPorToken(token, 'pago'));
+      if (!enlace) return res.status(404).json({ error: 'Enlace no válido' });
+      const { firmante, publicidad } = leerFirma(req.body || {});
+      const doc = await documentoVigente('clientes');
+      const previa = await actaClientesPorTelefono(enlace.telefono_e164);
+      if (previa && previa.version === doc.version) {
+        return res.json({ data: previa });
+      }
+      const acta = await registrarActa(req, {
+        clave: 'clientes',
+        motivo: 'alta',
+        firmante,
+        publicidad,
+        telefono: enlace.telefono_e164,
+      });
+      res.status(201).json({ data: acta });
+    } catch (error) {
+      console.error('[familia] legal post', error);
+      res.status(error.status || 500).json({
+        error: error.status ? error.message : 'No se pudo guardar la firma',
+      });
+    }
+  });
+
   // --- Público horario (token) ---
   app.get('/api/familia/:token', async (req, res) => {
     try {
@@ -934,6 +1015,14 @@ function mountDomainFamilia(app) {
       const enlace = await enlacePublicoPorToken(token, 'horario');
       if (!enlace) {
         return res.status(404).json({ error: 'Enlace no válido' });
+      }
+      try {
+        await exigirActaClientes(enlace.telefono_e164);
+      } catch (error) {
+        if (error.status) {
+          return res.status(error.status).json({ error: error.message, pendiente: true });
+        }
+        throw error;
       }
       await query(
         `UPDATE public.familia_enlaces SET last_used_at = now() WHERE id = $1`,
@@ -973,6 +1062,14 @@ function mountDomainFamilia(app) {
       const enlace = await enlacePublicoPorToken(token, 'horario');
       if (!enlace) {
         return res.status(404).json({ error: 'Enlace no válido' });
+      }
+      try {
+        await exigirActaClientes(enlace.telefono_e164);
+      } catch (error) {
+        if (error.status) {
+          return res.status(error.status).json({ error: error.message, pendiente: true });
+        }
+        throw error;
       }
       const inserted = await query(
         `INSERT INTO public.familia_solicitudes (enlace_id, telefono_e164, mensaje)

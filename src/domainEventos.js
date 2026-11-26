@@ -1,6 +1,7 @@
 const fs = require('fs');
 const crypto = require('crypto');
 const { query, withClient } = require('./db');
+const { leerFirma, registrarActa } = require('./domainLegal');
 const { requireAdmin, requireStaff } = require('./authz');
 const { requireUser } = require('./session');
 const { normalizarTelefonoE164 } = require('./telefono');
@@ -149,8 +150,12 @@ function publicEdicion(row) {
     fecha_inicio: row.fecha_inicio,
     fecha_fin: row.fecha_fin,
     inscripcion_abierta: row.inscripcion_abierta,
+    abre_at: row.abre_at,
+    cierra_at: row.cierra_at,
     aforo: row.aforo,
     precio_centimos: row.precio_centimos,
+    precio_alumno_centimos: row.precio_alumno_centimos,
+    precio_externo_centimos: row.precio_externo_centimos,
     cartel_path,
     cartel_url: cartel_path ? cartelPublicUrl(cartel_path) : null,
     tipo: {
@@ -330,18 +335,130 @@ async function registrarBitacora(db, edicionId, tipo, descripcion, datos, req) {
 }
 
 async function alumnoIdPorTelefono(db, telefonoE164) {
-  if (!telefonoE164) return null;
+  const lista = await alumnosPorTelefono(db, telefonoE164);
+  return lista[0]?.id || null;
+}
+
+async function alumnosPorTelefono(db, telefonoE164) {
+  if (!telefonoE164) return [];
   const run = db ? db.query.bind(db) : query;
   const { rows } = await run(
-    `SELECT id FROM alumnos WHERE telefono_e164 = $1 LIMIT 1`,
+    `SELECT id, nombre, apellidos
+     FROM alumnos
+     WHERE telefono_e164 = $1 AND COALESCE(activo, true) = true
+     ORDER BY nombre, apellidos`,
     [telefonoE164]
   );
-  return rows[0]?.id || null;
+  return rows;
+}
+
+function precioPara(ed, esAlumno) {
+  if (esAlumno && ed.precio_alumno_centimos != null) return ed.precio_alumno_centimos;
+  if (!esAlumno && ed.precio_externo_centimos != null) return ed.precio_externo_centimos;
+  return ed.precio_centimos ?? 0;
+}
+
+function evaluarPlazo(ed, esAlumno, now = new Date()) {
+  if (!ed.inscripcion_abierta) return { ok: false, motivo: 'Inscripción cerrada' };
+  if (ed.cierra_at && now.getTime() > new Date(ed.cierra_at).getTime()) {
+    return { ok: false, motivo: 'El plazo de inscripción ha cerrado' };
+  }
+  if (ed.abre_at) {
+    const abre = new Date(ed.abre_at).getTime();
+    const desde = esAlumno ? abre - 24 * 60 * 60 * 1000 : abre;
+    if (now.getTime() < desde) {
+      return {
+        ok: false,
+        motivo: esAlumno
+          ? 'La inscripción aún no ha abierto'
+          : 'Quien no es alumno puede apuntarse a partir del día de apertura',
+      };
+    }
+  }
+  return { ok: true, motivo: null };
+}
+
+function camposVisibles(schema, esAlumno) {
+  const list = Array.isArray(schema) ? schema : [];
+  return list.filter(field => !(esAlumno && field && field.solo_externo));
+}
+
+function nuevoTokenEntrada() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+function esUuid(value) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+    String(value || '')
+  );
+}
+
+function esTokenEntrada(value) {
+  return /^[A-Za-z0-9_-]{43,64}$/.test(String(value || ''));
+}
+
+function schemaNivel(schema) {
+  const list = Array.isArray(schema) ? schema : [];
+  return list.find(field => field && field.key === 'nivel') || null;
+}
+
+function textoCorto(value, max, etiqueta) {
+  if (typeof value === 'object' && value !== null) {
+    const err = new Error(`${etiqueta} no es válido`);
+    err.status = 400;
+    throw err;
+  }
+  const limpio = String(value ?? '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim();
+  if (limpio.length > max) {
+    const err = new Error(`${etiqueta} es demasiado largo`);
+    err.status = 400;
+    throw err;
+  }
+  return limpio;
+}
+
+const consultasTelefono = new Map();
+
+function permitirConsultaTelefono(req, res) {
+  const ahora = Date.now();
+  const ip = req.ip || 'desconocida';
+  const ventana = 10 * 60 * 1000;
+  let cupo = consultasTelefono.get(ip);
+  if (!cupo || ahora > cupo.hasta) {
+    cupo = { n: 0, hasta: ahora + ventana };
+    consultasTelefono.set(ip, cupo);
+  }
+  cupo.n += 1;
+  if (consultasTelefono.size > 5000) {
+    for (const [clave, valor] of consultasTelefono) {
+      if (ahora > valor.hasta) consultasTelefono.delete(clave);
+    }
+  }
+  if (cupo.n > 12) {
+    res.status(429).json({ error: 'Demasiadas consultas. Espera unos minutos.' });
+    return false;
+  }
+  return true;
+}
+
+function elegirAlumno(lista, nombre, apellidos) {
+  if (!lista.length) return null;
+  const n = String(nombre || '').trim().toLowerCase();
+  const a = String(apellidos || '').trim().toLowerCase();
+  const exacto = lista.find(
+    row =>
+      String(row.nombre || '').trim().toLowerCase() === n &&
+      String(row.apellidos || '').trim().toLowerCase() === a
+  );
+  return exacto || (lista.length === 1 ? lista[0] : null);
 }
 
 /**
  * Inserta una inscripción dentro de una TX abierta. Si el aforo está completo,
- * entra en lista de espera (salvo forzar). Enlaza alumno_id por teléfono.
+ * entra en lista de espera (salvo forzar). El precio queda fijado en la fila.
+ * La entrada solo nace si hay plaza.
  */
 async function insertarInscripcion(
   client,
@@ -350,7 +467,8 @@ async function insertarInscripcion(
   { forzar = false, requireAbierta = false } = {}
 ) {
   const lock = await client.query(
-    `SELECT id, aforo, inscripcion_abierta
+    `SELECT id, aforo, inscripcion_abierta, abre_at, cierra_at,
+            precio_centimos, precio_alumno_centimos, precio_externo_centimos
      FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
     [edicionId]
   );
@@ -360,9 +478,25 @@ async function insertarInscripcion(
     err.status = 404;
     throw err;
   }
-  if (requireAbierta && !ed.inscripcion_abierta) {
-    const err = new Error('Inscripción cerrada');
-    err.status = 403;
+  const alumnos = await alumnosPorTelefono(client, telefono);
+  const esAlumno = alumnos.length > 0;
+  if (requireAbierta) {
+    const plazo = evaluarPlazo(ed, esAlumno);
+    if (!plazo.ok) {
+      const err = new Error(plazo.motivo);
+      err.status = 403;
+      throw err;
+    }
+  }
+  const dup = await client.query(
+    `SELECT id FROM evento_inscripciones
+     WHERE edicion_id = $1 AND telefono_e164 = $2 AND estado <> 'rechazado'
+     LIMIT 1`,
+    [edicionId, telefono]
+  );
+  if (dup.rows[0]) {
+    const err = new Error('Este teléfono ya está inscrito en este evento');
+    err.status = 409;
     throw err;
   }
   let estadoFinal = estado || 'nuevo';
@@ -378,11 +512,14 @@ async function insertarInscripcion(
       listaEspera = true;
     }
   }
-  const alumnoId = await alumnoIdPorTelefono(client, telefono);
+  const alumno = elegirAlumno(alumnos, nombre, apellidos);
+  const importe = precioPara(ed, esAlumno);
+  const entrada = listaEspera || estadoFinal === 'rechazado' ? null : nuevoTokenEntrada();
   const inserted = await client.query(
     `INSERT INTO evento_inscripciones
-       (edicion_id, nombre, apellidos, telefono_e164, nivel, payload, estado, alumno_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       (edicion_id, nombre, apellidos, telefono_e164, nivel, payload, estado,
+        alumno_id, importe_previsto_centimos, entrada_token)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
      RETURNING *`,
     [
       edicionId,
@@ -392,10 +529,63 @@ async function insertarInscripcion(
       nivel || null,
       JSON.stringify(payload || {}),
       estadoFinal,
-      alumnoId,
+      alumno?.id || null,
+      importe,
+      entrada,
     ]
   );
   return { row: inserted.rows[0], listaEspera };
+}
+
+async function promoverEspera(client, edicionId) {
+  const ed = await client.query(
+    `SELECT id, aforo, cierra_at
+     FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
+    [edicionId]
+  );
+  const row = ed.rows[0];
+  if (!row) return null;
+  if (row.cierra_at && Date.now() > new Date(row.cierra_at).getTime()) return null;
+  if (row.aforo != null) {
+    const count = await client.query(
+      `SELECT count(*)::int AS n FROM evento_inscripciones
+       WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')`,
+      [edicionId]
+    );
+    if (count.rows[0].n >= row.aforo) return null;
+  }
+  const espera = await client.query(
+    `SELECT id FROM evento_inscripciones
+     WHERE edicion_id = $1 AND estado = 'espera'
+     ORDER BY created_at ASC
+     LIMIT 1
+     FOR UPDATE`,
+    [edicionId]
+  );
+  if (!espera.rows[0]) return null;
+  const token = nuevoTokenEntrada();
+  const updated = await client.query(
+    `UPDATE evento_inscripciones
+     SET estado = 'nuevo', entrada_token = $2, updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [espera.rows[0].id, token]
+  );
+  return updated.rows[0] || null;
+}
+
+async function asegurarEntrada(client, ins) {
+  if (!ins || ins.entrada_token) return ins;
+  if (ins.estado === 'espera' || ins.estado === 'rechazado') return ins;
+  const token = nuevoTokenEntrada();
+  const updated = await client.query(
+    `UPDATE evento_inscripciones
+     SET entrada_token = $2, updated_at = now()
+     WHERE id = $1 AND entrada_token IS NULL
+     RETURNING *`,
+    [ins.id, token]
+  );
+  return updated.rows[0] || ins;
 }
 
 function formatEuros(centimos) {
@@ -414,89 +604,175 @@ function ganadorDeResultado(m) {
   return 'empate';
 }
 
-async function computarClasificacion(edicionId) {
-  const [insc, res] = await Promise.all([
-    query(
-      `SELECT id, nombre, apellidos, nivel
-       FROM evento_inscripciones
-       WHERE edicion_id = $1 AND estado <> 'rechazado'`,
-      [edicionId]
-    ),
-    query(`SELECT * FROM evento_resultados WHERE edicion_id = $1`, [edicionId]),
-  ]);
-  const tabla = new Map();
-  for (const i of insc.rows) {
-    tabla.set(i.id, {
-      inscripcion_id: i.id,
-      nombre: i.nombre,
-      apellidos: i.apellidos,
-      nivel: i.nivel,
-      pj: 0,
-      pg: 0,
-      pe: 0,
-      pp: 0,
-      sf: 0,
-      sc: 0,
-      jf: 0,
-      jc: 0,
-      puntos: 0,
-    });
+function filaClasificacion(extra) {
+  return {
+    pj: 0,
+    pg: 0,
+    pe: 0,
+    pp: 0,
+    sf: 0,
+    sc: 0,
+    jf: 0,
+    jc: 0,
+    puntos: 0,
+    ...extra,
+  };
+}
+
+function sumarPartido(a, b, m) {
+  const g = ganadorDeResultado(m);
+  if (a) {
+    a.pj++;
+    a.sf += m.sets_a;
+    a.sc += m.sets_b;
+    a.jf += m.juegos_a;
+    a.jc += m.juegos_b;
   }
-  for (const m of res.rows) {
-    const a = tabla.get(m.inscripcion_a);
-    const b = tabla.get(m.inscripcion_b);
-    const g = ganadorDeResultado(m);
+  if (b) {
+    b.pj++;
+    b.sf += m.sets_b;
+    b.sc += m.sets_a;
+    b.jf += m.juegos_b;
+    b.jc += m.juegos_a;
+  }
+  if (g === 'a') {
     if (a) {
-      a.pj++;
-      a.sf += m.sets_a;
-      a.sc += m.sets_b;
-      a.jf += m.juegos_a;
-      a.jc += m.juegos_b;
+      a.pg++;
+      a.puntos += 3;
+    }
+    if (b) b.pp++;
+  } else if (g === 'b') {
+    if (b) {
+      b.pg++;
+      b.puntos += 3;
+    }
+    if (a) a.pp++;
+  } else {
+    if (a) {
+      a.pe++;
+      a.puntos += 1;
     }
     if (b) {
-      b.pj++;
-      b.sf += m.sets_b;
-      b.sc += m.sets_a;
-      b.jf += m.juegos_b;
-      b.jc += m.juegos_a;
-    }
-    if (g === 'a') {
-      if (a) {
-        a.pg++;
-        a.puntos += 3;
-      }
-      if (b) b.pp++;
-    } else if (g === 'b') {
-      if (b) {
-        b.pg++;
-        b.puntos += 3;
-      }
-      if (a) a.pp++;
-    } else {
-      if (a) {
-        a.pe++;
-        a.puntos += 1;
-      }
-      if (b) {
-        b.pe++;
-        b.puntos += 1;
-      }
+      b.pe++;
+      b.puntos += 1;
     }
   }
-  const arr = [...tabla.values()];
-  arr.sort(
+}
+
+function cerrarClasificacion(filas) {
+  filas.sort(
     (x, y) =>
       y.puntos - x.puntos ||
       y.sf - y.sc - (x.sf - x.sc) ||
       y.jf - y.jc - (x.jf - x.jc) ||
-      String(x.apellidos).localeCompare(String(y.apellidos))
+      String(x.apellidos || x.nombre).localeCompare(
+        String(y.apellidos || y.nombre),
+        'es'
+      )
   );
-  return arr.map((r, i) => ({
+  return filas.map((r, i) => ({
     ...r,
     pos: i + 1,
     dif_sets: r.sf - r.sc,
     dif_juegos: r.jf - r.jc,
   }));
+}
+
+function clavePareja(a, b) {
+  return [a, b].sort().join(':');
+}
+
+function nombresPareja(p) {
+  const n1 = `${p.a_nombre} ${p.a_apellidos}`.trim();
+  const n2 = `${p.b_nombre} ${p.b_apellidos}`.trim();
+  return [n1, n2].sort((x, y) => x.localeCompare(y, 'es'));
+}
+
+function etiquetaPareja(p) {
+  return nombresPareja(p).join(' / ');
+}
+
+function etiquetaParejaPublica(p) {
+  const corto = (nombre, apellidos) => {
+    const ini = apellidos ? `${String(apellidos).charAt(0)}.` : '';
+    return `${nombre} ${ini}`.trim();
+  };
+  return [corto(p.a_nombre, p.a_apellidos), corto(p.b_nombre, p.b_apellidos)]
+    .sort((x, y) => x.localeCompare(y, 'es'))
+    .join(' / ');
+}
+
+async function computarClasificacionParejas(edicionId, partidos) {
+  const { rows: parejas } = await query(
+    `SELECT p.id, p.inscripcion_a, p.inscripcion_b,
+            a.nombre AS a_nombre, a.apellidos AS a_apellidos,
+            b.nombre AS b_nombre, b.apellidos AS b_apellidos
+     FROM evento_parejas p
+     JOIN evento_inscripciones a ON a.id = p.inscripcion_a
+     JOIN evento_inscripciones b ON b.id = p.inscripcion_b
+     WHERE p.edicion_id = $1`,
+    [edicionId]
+  );
+  const porId = new Map(parejas.map(p => [p.id, p]));
+  const tabla = new Map();
+  const asegurar = p => {
+    const k = clavePareja(p.inscripcion_a, p.inscripcion_b);
+    if (!tabla.has(k)) {
+      tabla.set(
+        k,
+        filaClasificacion({
+          inscripcion_id: p.id,
+          pareja_id: p.id,
+          nombre: etiquetaPareja(p),
+          apellidos: '',
+          nombre_publico: etiquetaParejaPublica(p),
+          nivel: null,
+          es_pareja: true,
+        })
+      );
+    }
+    return tabla.get(k);
+  };
+  for (const p of parejas) asegurar(p);
+  for (const m of partidos) {
+    const pa = porId.get(m.pareja_a);
+    const pb = porId.get(m.pareja_b);
+    if (!pa || !pb) continue;
+    sumarPartido(asegurar(pa), asegurar(pb), m);
+  }
+  return cerrarClasificacion([...tabla.values()]);
+}
+
+async function computarClasificacion(edicionId) {
+  const res = await query(`SELECT * FROM evento_resultados WHERE edicion_id = $1`, [
+    edicionId,
+  ]);
+  const dePareja = res.rows.filter(m => m.pareja_a && m.pareja_b);
+  if (dePareja.length > 0) return computarClasificacionParejas(edicionId, dePareja);
+
+  const insc = await query(
+    `SELECT id, nombre, apellidos, nivel
+     FROM evento_inscripciones
+     WHERE edicion_id = $1 AND estado <> 'rechazado'`,
+    [edicionId]
+  );
+  const tabla = new Map();
+  for (const i of insc.rows) {
+    tabla.set(
+      i.id,
+      filaClasificacion({
+        inscripcion_id: i.id,
+        nombre: i.nombre,
+        apellidos: i.apellidos,
+        nivel: i.nivel,
+        es_pareja: false,
+      })
+    );
+  }
+  for (const m of res.rows) {
+    sumarPartido(tabla.get(m.inscripcion_a), tabla.get(m.inscripcion_b), m);
+  }
+  return cerrarClasificacion([...tabla.values()]);
 }
 
 // Rate limit en memoria muy simple para el voto público (anti-abuso básico).
@@ -543,8 +819,9 @@ function mountDomainEventos(app) {
       const { rows } = await query(
         `INSERT INTO evento_ediciones (
            tipo_id, nombre, temporada, fecha_inicio, fecha_fin,
-           publicado, inscripcion_abierta, aforo, precio_centimos, notas
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           publicado, inscripcion_abierta, aforo, precio_centimos, notas,
+           precio_alumno_centimos, precio_externo_centimos, abre_at, cierra_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          RETURNING *`,
         [
           tipoId,
@@ -560,6 +837,20 @@ function mountDomainEventos(app) {
               (body.precio_euros != null ? Number(body.precio_euros) * 100 : null)
           ),
           body.notas || null,
+          parsePrecioCentimos(
+            body.precio_alumno_centimos ??
+              (body.precio_alumno_euros != null ? Number(body.precio_alumno_euros) * 100 : null)
+          ),
+          parsePrecioCentimos(
+            body.precio_externo_centimos ??
+              (body.precio_externo_euros != null
+                ? Number(body.precio_externo_euros) * 100
+                : body.precio_euros != null
+                  ? Number(body.precio_euros) * 100
+                  : null)
+          ),
+          body.abre_at ? new Date(body.abre_at).toISOString() : null,
+          body.cierra_at ? new Date(body.cierra_at).toISOString() : null,
         ]
       );
       res.status(201).json({ data: rows[0] });
@@ -604,6 +895,31 @@ function mountDomainEventos(app) {
               : Number(body.precio_euros) * 100
           )
         );
+      }
+      if (body.precio_alumno_centimos !== undefined || body.precio_alumno_euros !== undefined) {
+        set(
+          'precio_alumno_centimos',
+          parsePrecioCentimos(
+            body.precio_alumno_centimos !== undefined
+              ? body.precio_alumno_centimos
+              : Number(body.precio_alumno_euros) * 100
+          )
+        );
+      }
+      if (body.precio_externo_centimos !== undefined || body.precio_externo_euros !== undefined) {
+        const externo = parsePrecioCentimos(
+          body.precio_externo_centimos !== undefined
+            ? body.precio_externo_centimos
+            : Number(body.precio_externo_euros) * 100
+        );
+        set('precio_externo_centimos', externo);
+        set('precio_centimos', externo);
+      }
+      if (body.abre_at !== undefined) {
+        set('abre_at', body.abre_at ? new Date(body.abre_at).toISOString() : null);
+      }
+      if (body.cierra_at !== undefined) {
+        set('cierra_at', body.cierra_at ? new Date(body.cierra_at).toISOString() : null);
       }
       if (body.cartel_path !== undefined) set('cartel_path', body.cartel_path || null);
       if (body.notas !== undefined) set('notas', body.notas || null);
@@ -825,7 +1141,7 @@ function mountDomainEventos(app) {
         if (!ESTADOS_INSCRIPCION.has(estado)) {
           return res.status(400).json({ error: 'estado inválido' });
         }
-        const row = await withClient(async client => {
+        const resultado = await withClient(async client => {
           await client.query('BEGIN');
           try {
             const updated = await client.query(
@@ -835,11 +1151,16 @@ function mountDomainEventos(app) {
                RETURNING *`,
               [id, estado]
             );
-            const ins = updated.rows[0];
+            let ins = updated.rows[0];
             if (!ins) {
               const err = new Error('Inscripción no encontrada');
               err.status = 404;
               throw err;
+            }
+            ins = await asegurarEntrada(client, ins);
+            let promovida = null;
+            if (estado === 'rechazado') {
+              promovida = await promoverEspera(client, ins.edicion_id);
             }
             if (estado === 'pagado') {
               const exists = await client.query(
@@ -852,7 +1173,7 @@ function mountDomainEventos(app) {
                   `SELECT precio_centimos FROM evento_ediciones WHERE id = $1`,
                   [ins.edicion_id]
                 );
-                const precio = ed.rows[0]?.precio_centimos;
+                const precio = ins.importe_previsto_centimos ?? ed.rows[0]?.precio_centimos;
                 if (precio != null && precio > 0) {
                   await client.query(
                     `INSERT INTO evento_movimientos
@@ -871,6 +1192,7 @@ function mountDomainEventos(app) {
                 `UPDATE evento_inscripciones
                  SET importe_pagado_centimos = coalesce(
                        importe_pagado_centimos,
+                       importe_previsto_centimos,
                        (SELECT precio_centimos FROM evento_ediciones WHERE id = $2)),
                      pagado_at = coalesce(pagado_at, now())
                  WHERE id = $1
@@ -878,15 +1200,16 @@ function mountDomainEventos(app) {
                 [id, ins.edicion_id]
               );
               await client.query('COMMIT');
-              return conImporte.rows[0];
+              return { row: conImporte.rows[0], promovida };
             }
             await client.query('COMMIT');
-            return ins;
+            return { row: ins, promovida };
           } catch (error) {
             await client.query('ROLLBACK');
             throw error;
           }
         });
+        const row = resultado.row;
         await registrarBitacora(
           null,
           row.edicion_id,
@@ -895,6 +1218,16 @@ function mountDomainEventos(app) {
           { inscripcion_id: row.id, estado },
           req
         );
+        if (resultado.promovida) {
+          await registrarBitacora(
+            null,
+            resultado.promovida.edicion_id,
+            'inscripcion',
+            `${resultado.promovida.nombre} ${resultado.promovida.apellidos} pasa de la lista de espera a tener plaza`,
+            { inscripcion_id: resultado.promovida.id },
+            req
+          );
+        }
         res.json({ data: row });
       } catch (error) {
         console.error('[eventos] patch inscripcion', error);
@@ -1471,6 +1804,7 @@ function mountDomainEventos(app) {
                     ? Math.round(Number(body.cantidad_euros) * 100)
                     : null)
               ) ??
+              ins.importe_previsto_centimos ??
               ins.importe_pagado_centimos ??
               ed.rows[0]?.precio_centimos ??
               0;
@@ -1652,6 +1986,118 @@ function mountDomainEventos(app) {
     }
   );
 
+  // ——— Parejas ———
+  app.get(
+    '/api/eventos/ediciones/:id/parejas',
+    requireUser,
+    requireStaff,
+    async (req, res) => {
+      try {
+        const id = String(req.params.id || '');
+        const { rows } = await query(
+          `SELECT p.*,
+                  a.nombre AS a_nombre, a.apellidos AS a_apellidos,
+                  b.nombre AS b_nombre, b.apellidos AS b_apellidos
+           FROM evento_parejas p
+           JOIN evento_inscripciones a ON a.id = p.inscripcion_a
+           JOIN evento_inscripciones b ON b.id = p.inscripcion_b
+           WHERE p.edicion_id = $1
+           ORDER BY p.created_at ASC`,
+          [id]
+        );
+        res.json({ data: rows });
+      } catch (error) {
+        console.error('[eventos] parejas', error);
+        res.status(500).json({ error: error.message || 'Error' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/eventos/ediciones/:id/parejas',
+    requireUser,
+    requireStaff,
+    async (req, res) => {
+      try {
+        const edicionId = String(req.params.id || '');
+        const body = req.body || {};
+        const a = String(body.inscripcion_a || '');
+        const b = String(body.inscripcion_b || '');
+        const jornadaId = body.jornada_id ? String(body.jornada_id) : null;
+        if (!a || !b || a === b) {
+          return res.status(400).json({ error: 'Elige dos jugadores distintos' });
+        }
+        const inscritas = await query(
+          `SELECT id FROM evento_inscripciones
+           WHERE edicion_id = $1 AND id = ANY($2::uuid[]) AND estado <> 'rechazado'`,
+          [edicionId, [a, b]]
+        );
+        if (inscritas.rows.length !== 2) {
+          return res.status(400).json({ error: 'Elige dos inscritos de esta edición' });
+        }
+        if (jornadaId) {
+          const jor = await query(
+            `SELECT id FROM evento_jornadas WHERE id = $1 AND edicion_id = $2`,
+            [jornadaId, edicionId]
+          );
+          if (!jor.rows[0]) {
+            return res.status(400).json({ error: 'La jornada no es de esta edición' });
+          }
+        }
+        const inserted = await query(
+          `INSERT INTO evento_parejas (edicion_id, jornada_id, inscripcion_a, inscripcion_b)
+           VALUES ($1,$2,$3,$4)
+           RETURNING id`,
+          [edicionId, jornadaId, a, b]
+        );
+        const { rows } = await query(
+          `SELECT p.*,
+                  a.nombre AS a_nombre, a.apellidos AS a_apellidos,
+                  b.nombre AS b_nombre, b.apellidos AS b_apellidos
+           FROM evento_parejas p
+           JOIN evento_inscripciones a ON a.id = p.inscripcion_a
+           JOIN evento_inscripciones b ON b.id = p.inscripcion_b
+           WHERE p.id = $1`,
+          [inserted.rows[0].id]
+        );
+        res.status(201).json({ data: rows[0] });
+      } catch (error) {
+        console.error('[eventos] crear pareja', error);
+        if (error.code === '23505') {
+          return res.status(400).json({
+            error: 'Esa pareja ya está creada en esta jornada',
+          });
+        }
+        res.status(error.code === '23503' ? 400 : 500).json({
+          error: error.message || 'Error',
+        });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/eventos/parejas/:id',
+    requireUser,
+    requireStaff,
+    async (req, res) => {
+      try {
+        const { rowCount } = await query(`DELETE FROM evento_parejas WHERE id = $1`, [
+          String(req.params.id || ''),
+        ]);
+        if (!rowCount) return res.status(404).json({ error: 'No encontrada' });
+        res.json({ ok: true });
+      } catch (error) {
+        console.error('[eventos] borrar pareja', error);
+        if (error.code === '23503') {
+          return res.status(400).json({
+            error: 'Esa pareja ya tiene partidos. Borra antes esos resultados.',
+          });
+        }
+        res.status(500).json({ error: error.message || 'Error' });
+      }
+    }
+  );
+
   // ——— Resultados + clasificación ———
   app.get(
     '/api/eventos/ediciones/:id/resultados',
@@ -1663,12 +2109,22 @@ function mountDomainEventos(app) {
         const { rows } = await query(
           `SELECT r.*,
                   ia.nombre AS a_nombre, ia.apellidos AS a_apellidos,
-                  ib.nombre AS b_nombre, ib.apellidos AS b_apellidos
+                  ib.nombre AS b_nombre, ib.apellidos AS b_apellidos,
+                  pa1.nombre AS pa1_nombre, pa1.apellidos AS pa1_apellidos,
+                  pa2.nombre AS pa2_nombre, pa2.apellidos AS pa2_apellidos,
+                  pb1.nombre AS pb1_nombre, pb1.apellidos AS pb1_apellidos,
+                  pb2.nombre AS pb2_nombre, pb2.apellidos AS pb2_apellidos
            FROM evento_resultados r
-           JOIN evento_inscripciones ia ON ia.id = r.inscripcion_a
-           JOIN evento_inscripciones ib ON ib.id = r.inscripcion_b
+           LEFT JOIN evento_inscripciones ia ON ia.id = r.inscripcion_a
+           LEFT JOIN evento_inscripciones ib ON ib.id = r.inscripcion_b
+           LEFT JOIN evento_parejas pa ON pa.id = r.pareja_a
+           LEFT JOIN evento_inscripciones pa1 ON pa1.id = pa.inscripcion_a
+           LEFT JOIN evento_inscripciones pa2 ON pa2.id = pa.inscripcion_b
+           LEFT JOIN evento_parejas pb ON pb.id = r.pareja_b
+           LEFT JOIN evento_inscripciones pb1 ON pb1.id = pb.inscripcion_a
+           LEFT JOIN evento_inscripciones pb2 ON pb2.id = pb.inscripcion_b
            WHERE r.edicion_id = $1
-           ORDER BY r.created_at DESC`,
+           ORDER BY r.rotacion NULLS LAST, r.created_at ASC`,
           [id]
         );
         res.json({ data: rows });
@@ -1687,11 +2143,6 @@ function mountDomainEventos(app) {
       try {
         const edicionId = String(req.params.id || '');
         const body = req.body || {};
-        const a = String(body.inscripcion_a || '');
-        const b = String(body.inscripcion_b || '');
-        if (!a || !b || a === b) {
-          return res.status(400).json({ error: 'Elige dos inscritos distintos' });
-        }
         const toInt = v => {
           const n = Math.trunc(Number(v));
           return Number.isFinite(n) && n >= 0 ? n : 0;
@@ -1705,6 +2156,122 @@ function mountDomainEventos(app) {
         if (!ganador) {
           ganador = setsA > setsB ? 'a' : setsB > setsA ? 'b' : 'empate';
         }
+        const notas = body.notas ? String(body.notas).trim() : null;
+        const jornadaId = body.jornada_id ? String(body.jornada_id) : null;
+        const parejaA = body.pareja_a ? String(body.pareja_a) : '';
+        const parejaB = body.pareja_b ? String(body.pareja_b) : '';
+
+        if (parejaA || parejaB) {
+          if (!parejaA || !parejaB || parejaA === parejaB) {
+            return res.status(400).json({ error: 'Elige dos parejas distintas' });
+          }
+          if (!jornadaId) {
+            return res.status(400).json({ error: 'Elige la jornada del partido' });
+          }
+          let rotacion = Math.trunc(Number(body.rotacion));
+          if (!Number.isFinite(rotacion) || rotacion < 1) rotacion = 1;
+          const jor = await query(
+            `SELECT id FROM evento_jornadas WHERE id = $1 AND edicion_id = $2`,
+            [jornadaId, edicionId]
+          );
+          if (!jor.rows[0]) {
+            return res.status(400).json({ error: 'La jornada no es de esta edición' });
+          }
+          const parejas = await query(
+            `SELECT id, edicion_id, jornada_id, inscripcion_a, inscripcion_b
+             FROM evento_parejas WHERE id = ANY($1::uuid[])`,
+            [[parejaA, parejaB]]
+          );
+          if (parejas.rows.length !== 2) {
+            return res.status(400).json({ error: 'Pareja no encontrada' });
+          }
+          const pa = parejas.rows.find(p => p.id === parejaA);
+          const pb = parejas.rows.find(p => p.id === parejaB);
+          if (pa.edicion_id !== edicionId || pb.edicion_id !== edicionId) {
+            return res.status(400).json({ error: 'La pareja no es de esta edición' });
+          }
+          for (const p of [pa, pb]) {
+            if (p.jornada_id && p.jornada_id !== jornadaId) {
+              return res.status(400).json({ error: 'La pareja es de otra jornada' });
+            }
+          }
+          const jugadores = [
+            pa.inscripcion_a,
+            pa.inscripcion_b,
+            pb.inscripcion_a,
+            pb.inscripcion_b,
+          ];
+          if (new Set(jugadores).size !== 4) {
+            return res
+              .status(400)
+              .json({ error: 'Las dos parejas comparten un jugador' });
+          }
+          const ocupado = await query(
+            `SELECT 1
+             FROM evento_resultados r
+             JOIN evento_parejas xa ON xa.id = r.pareja_a
+             JOIN evento_parejas xb ON xb.id = r.pareja_b
+             WHERE r.jornada_id = $1
+               AND r.rotacion = $2
+               AND (
+                 xa.inscripcion_a = ANY($3::uuid[])
+                 OR xa.inscripcion_b = ANY($3::uuid[])
+                 OR xb.inscripcion_a = ANY($3::uuid[])
+                 OR xb.inscripcion_b = ANY($3::uuid[])
+               )
+             LIMIT 1`,
+            [jornadaId, rotacion, jugadores]
+          );
+          if (ocupado.rows.length) {
+            return res.status(400).json({
+              error: 'Un jugador de estas parejas ya tiene partido en esta rotación',
+            });
+          }
+          const { rows } = await query(
+            `INSERT INTO evento_resultados
+               (edicion_id, jornada_id, pareja_a, pareja_b, rotacion,
+                sets_a, sets_b, juegos_a, juegos_b, walkover, ganador, notas)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+             RETURNING *`,
+            [
+              edicionId,
+              jornadaId,
+              parejaA,
+              parejaB,
+              rotacion,
+              setsA,
+              setsB,
+              toInt(body.juegos_a),
+              toInt(body.juegos_b),
+              walkover,
+              ganador,
+              notas,
+            ]
+          );
+          const etiqueta = async idPareja => {
+            const p = parejas.rows.find(x => x.id === idPareja);
+            const nom = await query(
+              `SELECT nombre, apellidos FROM evento_inscripciones WHERE id = ANY($1::uuid[])`,
+              [[p.inscripcion_a, p.inscripcion_b]]
+            );
+            return nom.rows.map(r => `${r.nombre} ${r.apellidos}`).join(' + ');
+          };
+          await registrarBitacora(
+            null,
+            edicionId,
+            'resultado',
+            `Rotación ${rotacion}: ${await etiqueta(parejaA)} ${setsA}–${setsB} ${await etiqueta(parejaB)}${walkover ? ' (W.O.)' : ''}`,
+            { resultado_id: rows[0].id },
+            req
+          );
+          return res.status(201).json({ data: rows[0] });
+        }
+
+        const a = String(body.inscripcion_a || '');
+        const b = String(body.inscripcion_b || '');
+        if (!a || !b || a === b) {
+          return res.status(400).json({ error: 'Elige dos inscritos distintos' });
+        }
         const { rows } = await query(
           `INSERT INTO evento_resultados
              (edicion_id, jornada_id, inscripcion_a, inscripcion_b,
@@ -1713,7 +2280,7 @@ function mountDomainEventos(app) {
            RETURNING *`,
           [
             edicionId,
-            body.jornada_id ? String(body.jornada_id) : null,
+            jornadaId,
             a,
             b,
             setsA,
@@ -1722,7 +2289,7 @@ function mountDomainEventos(app) {
             toInt(body.juegos_b),
             walkover,
             ganador,
-            body.notas ? String(body.notas).trim() : null,
+            notas,
           ]
         );
         const nombres = await query(
@@ -2054,7 +2621,9 @@ function mountDomainEventos(app) {
     try {
       const { rows } = await query(
         `SELECT e.id, e.nombre, e.temporada, e.fecha_inicio, e.fecha_fin,
-                e.inscripcion_abierta, e.aforo, e.precio_centimos, e.cartel_path,
+                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo,
+                e.precio_centimos, e.precio_alumno_centimos, e.precio_externo_centimos,
+                e.cartel_path,
                 t.id AS tipo_id, t.slug AS tipo_slug, t.nombre AS tipo_nombre,
                 t.subtitle AS tipo_subtitle, t.theme AS tipo_theme,
                 t.color AS tipo_color, t.accent AS tipo_accent,
@@ -2078,7 +2647,9 @@ function mountDomainEventos(app) {
       if (!slug) return res.status(400).json({ error: 'slug obligatorio' });
       const { rows } = await query(
         `SELECT e.id, e.nombre, e.temporada, e.fecha_inicio, e.fecha_fin,
-                e.inscripcion_abierta, e.aforo, e.precio_centimos, e.cartel_path,
+                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo,
+                e.precio_centimos, e.precio_alumno_centimos, e.precio_externo_centimos,
+                e.cartel_path,
                 t.id AS tipo_id, t.slug AS tipo_slug, t.nombre AS tipo_nombre,
                 t.subtitle AS tipo_subtitle, t.theme AS tipo_theme,
                 t.color AS tipo_color, t.accent AS tipo_accent,
@@ -2100,9 +2671,41 @@ function mountDomainEventos(app) {
     }
   });
 
+  app.get('/api/public/eventos/:id/consulta', async (req, res) => {
+    try {
+      if (!permitirConsultaTelefono(req, res)) return;
+      const edicionId = String(req.params.id || '');
+      if (!esUuid(edicionId)) return res.status(404).json({ error: 'Evento no encontrado' });
+      const edicion = await getEdicionJoin(edicionId);
+      if (!edicion || !edicion.publicado) {
+        return res.status(404).json({ error: 'Evento no encontrado' });
+      }
+      const telefono = normalizarTelefonoE164(req.query.telefono || '');
+      if (!telefono) return res.status(400).json({ error: 'Teléfono no válido' });
+      const alumnos = await alumnosPorTelefono(null, telefono);
+      const esAlumno = alumnos.length > 0;
+      const plazo = evaluarPlazo(edicion, esAlumno);
+      res.json({
+        data: {
+          es_alumno: esAlumno,
+          alumnos: alumnos.map(a => ({ nombre: a.nombre, apellidos: a.apellidos })),
+          precio_centimos: precioPara(edicion, esAlumno),
+          puede: plazo.ok,
+          motivo: plazo.motivo,
+          campos: camposVisibles(edicion.form_schema, esAlumno),
+        },
+      });
+    } catch (error) {
+      console.error('[eventos] consulta telefono', error);
+      res.status(500).json({ error: 'No se pudo consultar el teléfono' });
+    }
+  });
+
   app.get('/api/public/eventos/:id', async (req, res) => {
     try {
-      const row = await getEdicionJoin(String(req.params.id || ''));
+      const edicionId = String(req.params.id || '');
+      if (!esUuid(edicionId)) return res.status(404).json({ error: 'Evento no encontrado' });
+      const row = await getEdicionJoin(edicionId);
       if (!row || !row.publicado) {
         return res.status(404).json({ error: 'Evento no encontrado' });
       }
@@ -2116,6 +2719,7 @@ function mountDomainEventos(app) {
   app.post('/api/public/eventos/:id/inscripciones', async (req, res) => {
     try {
       const edicionId = String(req.params.id || '');
+      if (!esUuid(edicionId)) return res.status(404).json({ error: 'Evento no encontrado' });
       const body = req.body || {};
       // Honeypot anti-bots
       if (body.website || body.company) {
@@ -2130,32 +2734,62 @@ function mountDomainEventos(app) {
         return res.status(403).json({ error: 'Inscripción cerrada' });
       }
 
-      const nombre = String(body.nombre || '').trim();
-      const apellidos = String(body.apellidos || '').trim();
+      const nombre = textoCorto(body.nombre, 80, 'El nombre');
+      const apellidos = textoCorto(body.apellidos, 120, 'Los apellidos');
       const telefono = normalizarTelefonoE164(body.telefono || body.telefono_e164);
-      const nivel = body.nivel != null ? String(body.nivel).trim() : null;
+      const nivelCampo = schemaNivel(edicion.form_schema);
+      const nivel = body.nivel == null || body.nivel === ''
+        ? ''
+        : textoCorto(body.nivel, 40, 'El nivel');
 
       if (!nombre || !apellidos || !telefono) {
         return res.status(400).json({
           error: 'nombre, apellidos y teléfono válido son obligatorios',
         });
       }
+      if (nivel && nivelCampo?.options && !nivelCampo.options.includes(nivel)) {
+        return res.status(400).json({ error: 'Elige un nivel de la lista' });
+      }
 
-      const schema = Array.isArray(edicion.form_schema) ? edicion.form_schema : [];
+      const schemaBase = Array.isArray(edicion.form_schema) ? edicion.form_schema : [];
+      const alumnosPrevios = await alumnosPorTelefono(null, telefono);
+      const schema = camposVisibles(schemaBase, alumnosPrevios.length > 0);
       const payload = {};
       for (const field of schema) {
         const key = field?.key;
-        if (!key || key === 'nombre' || key === 'apellidos' || key === 'telefono' || key === 'nivel') {
+        if (!key || !/^[a-z0-9_]{1,40}$/i.test(key)) continue;
+        if (key === 'nombre' || key === 'apellidos' || key === 'telefono' || key === 'nivel') {
           continue;
         }
-        if (body[key] !== undefined && body[key] !== null && body[key] !== '') {
-          payload[key] = body[key];
-        } else if (field.required) {
-          return res.status(400).json({ error: `Falta el campo ${field.label || key}` });
+        const raw = body[key];
+        if (raw === undefined || raw === null || raw === '') {
+          if (field.required) {
+            return res.status(400).json({ error: `Falta el campo ${field.label || key}` });
+          }
+          continue;
         }
+        const valor = textoCorto(raw, 300, field.label || key);
+        if (
+          field.type === 'select' &&
+          Array.isArray(field.options) &&
+          !field.options.map(opcion => String(opcion)).includes(valor)
+        ) {
+          return res.status(400).json({ error: `Elige una opción válida en ${field.label || key}` });
+        }
+        if (field.type === 'number' && !/^\d{1,4}$/.test(valor)) {
+          return res.status(400).json({ error: `${field.label || key} no es válido` });
+        }
+        payload[key] = valor;
       }
       if (schema.some(f => f.key === 'nivel' && f.required) && !nivel) {
         return res.status(400).json({ error: 'nivel es obligatorio' });
+      }
+
+      let firma;
+      try {
+        firma = leerFirma(body.legal || {});
+      } catch (error) {
+        return res.status(error.status || 400).json({ error: error.message });
       }
 
       const { row, listaEspera } = await withClient(async client => {
@@ -2167,6 +2801,14 @@ function mountDomainEventos(app) {
             { nombre, apellidos, telefono, nivel, payload, estado: 'nuevo' },
             { requireAbierta: true }
           );
+          await registrarActa(req, {
+            clave: 'potenciales',
+            motivo: 'alta',
+            firmante: firma.firmante,
+            publicidad: firma.publicidad,
+            telefono,
+            inscripcionId: result.row.id,
+          }, client);
           await client.query('COMMIT');
           return result;
         } catch (error) {
@@ -2185,14 +2827,114 @@ function mountDomainEventos(app) {
       );
 
       res.status(201).json({
-        data: { id: row.id, created_at: row.created_at, estado: row.estado },
+        data: {
+          id: row.id,
+          created_at: row.created_at,
+          estado: row.estado,
+          importe_previsto_centimos: row.importe_previsto_centimos,
+          entrada_path: row.entrada_token ? `/e/${row.entrada_token}` : null,
+        },
         lista_espera: listaEspera,
       });
     } catch (error) {
       console.error('[eventos] public inscribir', error);
+      if (error.code === '23505') {
+        return res.status(409).json({ error: 'Este teléfono ya está inscrito en este evento' });
+      }
       res.status(error.status || 500).json({
         error: error.status ? error.message : 'No se pudo registrar la inscripción',
       });
+    }
+  });
+
+  app.get('/api/public/entradas/:token', async (req, res) => {
+    try {
+      const token = String(req.params.token || '');
+      if (!esTokenEntrada(token)) {
+        return res.status(404).json({ error: 'Esta entrada no es válida' });
+      }
+      const { rows } = await query(
+        `SELECT i.nombre, i.apellidos, i.estado, i.entrada_usada_at, i.alumno_id,
+                e.nombre AS evento, e.fecha_inicio
+         FROM evento_inscripciones i
+         JOIN evento_ediciones e ON e.id = i.edicion_id
+         WHERE i.entrada_token = $1`,
+        [token]
+      );
+      const row = rows[0];
+      if (!row || row.estado === 'rechazado' || row.estado === 'espera') {
+        return res.status(404).json({ error: 'Esta entrada no es válida' });
+      }
+      res.json({
+        data: {
+          nombre: row.nombre,
+          apellidos: row.apellidos,
+          evento: row.evento,
+          fecha_inicio: row.fecha_inicio,
+          alumno: Boolean(row.alumno_id),
+          usada: Boolean(row.entrada_usada_at),
+          usada_at: row.entrada_usada_at,
+        },
+      });
+    } catch (error) {
+      console.error('[eventos] entrada publica', error);
+      res.status(500).json({ error: 'No se pudo cargar la entrada' });
+    }
+  });
+
+  app.post('/api/eventos/entradas/canjear', requireUser, requireStaff, async (req, res) => {
+    try {
+      const token = String(req.body?.token || '').trim();
+      if (!esTokenEntrada(token)) return res.status(400).json({ error: 'El código no es válido' });
+      const cur = await query(
+        `SELECT i.*, e.nombre AS evento
+         FROM evento_inscripciones i
+         JOIN evento_ediciones e ON e.id = i.edicion_id
+         WHERE i.entrada_token = $1`,
+        [token]
+      );
+      const ins = cur.rows[0];
+      if (!ins || ins.estado === 'rechazado' || ins.estado === 'espera') {
+        return res.status(404).json({ error: 'Esta entrada no es válida' });
+      }
+      if (ins.entrada_usada_at) {
+        return res.status(409).json({
+          error: 'Esta entrada ya se usó',
+          usada_at: ins.entrada_usada_at,
+          nombre: ins.nombre,
+          apellidos: ins.apellidos,
+        });
+      }
+      const upd = await query(
+        `UPDATE evento_inscripciones
+         SET entrada_usada_at = now()
+         WHERE id = $1 AND entrada_usada_at IS NULL
+         RETURNING entrada_usada_at`,
+        [ins.id]
+      );
+      if (!upd.rows[0]) {
+        return res.status(409).json({ error: 'Esta entrada ya se usó' });
+      }
+      await registrarBitacora(
+        null,
+        ins.edicion_id,
+        'entrada',
+        `Entrada usada: ${ins.nombre} ${ins.apellidos}`,
+        { inscripcion_id: ins.id },
+        req
+      );
+      res.json({
+        data: {
+          nombre: ins.nombre,
+          apellidos: ins.apellidos,
+          evento: ins.evento,
+          alumno: Boolean(ins.alumno_id),
+          usada_at: upd.rows[0].entrada_usada_at,
+        },
+      });
+    } catch (error) {
+      console.error('[eventos] canjear entrada', error);
+      res.status(500).json({ error: 'No se pudo canjear la entrada' });
     }
   });
 
@@ -2200,6 +2942,7 @@ function mountDomainEventos(app) {
   app.get('/api/public/eventos/:id/clasificacion', async (req, res) => {
     try {
       const id = String(req.params.id || '');
+      if (!esUuid(id)) return res.status(404).json({ error: 'No disponible' });
       const ed = await query(
         `SELECT id, nombre, publicado FROM evento_ediciones WHERE id = $1`,
         [id]
@@ -2211,8 +2954,12 @@ function mountDomainEventos(app) {
       // En público solo exponemos nombre + inicial del apellido.
       const data = tabla.map(r => ({
         pos: r.pos,
-        nombre: r.nombre,
-        apellido_inicial: r.apellidos ? `${String(r.apellidos).charAt(0)}.` : '',
+        nombre: r.es_pareja ? r.nombre_publico : r.nombre,
+        apellido_inicial: r.es_pareja
+          ? ''
+          : r.apellidos
+            ? `${String(r.apellidos).charAt(0)}.`
+            : '',
         pj: r.pj,
         pg: r.pg,
         pe: r.pe,

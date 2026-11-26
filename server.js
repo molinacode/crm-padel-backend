@@ -20,6 +20,7 @@ const { mountDomainClases } = require('./src/domainClases');
 const { mountDomainPagos } = require('./src/domainPagos');
 const { mountDomainAsistencias } = require('./src/domainAsistencias');
 const { mountDomainDashboard } = require('./src/domainDashboard');
+const { mountDomainLegal } = require('./src/domainLegal');
 const { profesorPuede } = require('./src/authz');
 const { resolveProfesorScope, scopePlanForProfesor } = require('./src/profesorScope');
 const { query } = require('./src/db');
@@ -57,8 +58,11 @@ app.use((req, res, next) => {
     req.path.startsWith('/p/') ||
     req.path.startsWith('/v/') ||
     req.path.startsWith('/r/') ||
+    req.path.startsWith('/e/') ||
     req.path.startsWith('/api/familia') ||
-    req.path.startsWith('/api/public/votaciones')
+    req.path.startsWith('/api/public/votaciones') ||
+    req.path.startsWith('/api/public/entradas') ||
+    req.path.startsWith('/api/legal')
   ) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -121,7 +125,8 @@ app.get('/api/health', async (_req, res) => {
     await query('SELECT 1');
     res.json({ ok: true, service: 'crm-padel', db: 'ok' });
   } catch (error) {
-    res.status(503).json({ ok: false, service: 'crm-padel', db: error.message });
+    console.error('[health] db', error.message);
+    res.status(503).json({ ok: false, service: 'crm-padel', db: 'error' });
   }
 });
 
@@ -129,6 +134,7 @@ app.use('/api/auth/login', rateLimit({ windowMs: 60_000, max: 20 }));
 // Público con token en URL: límite más bajo por IP (vista previa WA + abuso).
 app.use('/api/familia', rateLimit({ windowMs: 60_000, max: 30 }));
 app.use('/api/public/eventos', rateLimit({ windowMs: 60_000, max: 60 }));
+app.use('/api/public/entradas', rateLimit({ windowMs: 60_000, max: 60 }));
 app.use('/api/public/votaciones', rateLimit({ windowMs: 60_000, max: 60 }));
 app.use('/api/public/carteles', rateLimit({ windowMs: 60_000, max: 120 }));
 mountAuth(app);
@@ -144,6 +150,7 @@ mountDomainClases(app);
 mountDomainPagos(app);
 mountDomainAsistencias(app);
 mountDomainDashboard(app);
+mountDomainLegal(app);
 mountStorage(app);
 
 app.post(
