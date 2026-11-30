@@ -345,13 +345,26 @@ async function alumnosPorTelefono(db, telefonoE164) {
   if (!telefonoE164) return [];
   const run = db ? db.query.bind(db) : query;
   const { rows } = await run(
-    `SELECT id, nombre, apellidos
+    `SELECT id, nombre
      FROM alumnos
      WHERE telefono_e164 = $1 AND COALESCE(activo, true) = true
-     ORDER BY nombre, apellidos`,
+     ORDER BY nombre`,
     [telefonoE164]
   );
-  return rows;
+  return rows.map(row => {
+    const partes = String(row.nombre || '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    if (partes.length < 2) {
+      return { id: row.id, nombre: partes[0] || '', apellidos: '' };
+    }
+    return {
+      id: row.id,
+      nombre: partes[0],
+      apellidos: partes.slice(1).join(' '),
+    };
+  });
 }
 
 function precioPara(ed, esAlumno) {
