@@ -154,6 +154,7 @@ function publicEdicion(row) {
     abre_at: row.abre_at,
     cierra_at: row.cierra_at,
     aforo: row.aforo,
+    aforo_por_nivel: row.aforo_por_nivel ?? null,
     precio_centimos: row.precio_centimos,
     precio_alumno_centimos: row.precio_alumno_centimos,
     precio_externo_centimos: row.precio_externo_centimos,
@@ -368,11 +369,16 @@ function evaluarPlazo(ed, esAlumno, now = new Date()) {
     const abre = new Date(ed.abre_at).getTime();
     const desde = esAlumno ? abre - 24 * 60 * 60 * 1000 : abre;
     if (now.getTime() < desde) {
+      const dia = new Intl.DateTimeFormat('es-ES', {
+        timeZone: 'Europe/Madrid',
+        day: 'numeric',
+        month: 'long',
+      }).format(new Date(ed.abre_at));
       return {
         ok: false,
         motivo: esAlumno
           ? 'La inscripción aún no ha abierto'
-          : 'Quien no es alumno puede apuntarse a partir del día de apertura',
+          : `La inscripción abre el ${dia}`,
       };
     }
   }
@@ -483,7 +489,7 @@ async function insertarInscripcion(
   { forzar = false, requireAbierta = false } = {}
 ) {
   const lock = await client.query(
-    `SELECT id, aforo, inscripcion_abierta, abre_at, cierra_at,
+    `SELECT id, aforo, aforo_por_nivel, inscripcion_abierta, abre_at, cierra_at,
             precio_centimos, precio_alumno_centimos, precio_externo_centimos
      FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
     [edicionId]
@@ -523,6 +529,27 @@ async function insertarInscripcion(
       [edicionId]
     );
     if (count.rows[0].n >= ed.aforo) estadoFinal = 'espera';
+  }
+  if (
+    ed.aforo_por_nivel != null &&
+    nivel &&
+    estadoFinal !== 'espera' &&
+    estadoFinal !== 'rechazado' &&
+    !forzar
+  ) {
+    const porNivel = await client.query(
+      `SELECT count(*)::int AS n FROM evento_inscripciones
+       WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')
+         AND lower(nivel) = lower($2)`,
+      [edicionId, nivel]
+    );
+    if (porNivel.rows[0].n >= ed.aforo_por_nivel) {
+      const err = new Error(
+        `El nivel ${nivel} ya tiene las ${ed.aforo_por_nivel} plazas`
+      );
+      err.status = 409;
+      throw err;
+    }
   }
   const alumno = elegirAlumno(alumnos, nombre, apellidos);
   const importe = precioPara(ed, esAlumno);
@@ -630,7 +657,7 @@ async function ofrecerPlazas(client, edicionId) {
 
 async function ofrecerUnaPlaza(client, edicionId) {
   const ed = await client.query(
-    `SELECT id, aforo, cierra_at
+    `SELECT id, aforo, aforo_por_nivel, cierra_at
      FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
     [edicionId]
   );
@@ -646,14 +673,27 @@ async function ofrecerUnaPlaza(client, edicionId) {
     if (count.rows[0].n >= row.aforo) return null;
   }
   const espera = await client.query(
-    `SELECT id FROM evento_inscripciones
+    `SELECT id, nivel FROM evento_inscripciones
      WHERE edicion_id = $1 AND estado = 'espera'
      ORDER BY espera_desde ASC NULLS LAST, created_at ASC
-     LIMIT 1
      FOR UPDATE`,
     [edicionId]
   );
-  if (!espera.rows[0]) return null;
+  let elegido = null;
+  for (const candidato of espera.rows) {
+    if (row.aforo_por_nivel != null && candidato.nivel) {
+      const porNivel = await client.query(
+        `SELECT count(*)::int AS n FROM evento_inscripciones
+         WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')
+           AND lower(nivel) = lower($2)`,
+        [edicionId, candidato.nivel]
+      );
+      if (porNivel.rows[0].n >= row.aforo_por_nivel) continue;
+    }
+    elegido = candidato;
+    break;
+  }
+  if (!elegido) return null;
   const token = nuevoTokenEntrada();
   const updated = await client.query(
     `UPDATE evento_inscripciones
@@ -661,7 +701,7 @@ async function ofrecerUnaPlaza(client, edicionId) {
          espera_desde = NULL, updated_at = now()
      WHERE id = $1 AND estado = 'espera'
      RETURNING *`,
-    [espera.rows[0].id, token]
+    [elegido.id, token]
   );
   return updated.rows[0] || null;
 }
@@ -2846,7 +2886,7 @@ function mountDomainEventos(app) {
     try {
       const { rows } = await query(
         `SELECT e.id, e.nombre, e.temporada, e.fecha_inicio, e.fecha_fin,
-                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo,
+                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo, e.aforo_por_nivel,
                 e.precio_centimos, e.precio_alumno_centimos, e.precio_externo_centimos,
                 e.cartel_path,
                 t.id AS tipo_id, t.slug AS tipo_slug, t.nombre AS tipo_nombre,
@@ -2872,7 +2912,7 @@ function mountDomainEventos(app) {
       if (!slug) return res.status(400).json({ error: 'slug obligatorio' });
       const { rows } = await query(
         `SELECT e.id, e.nombre, e.temporada, e.fecha_inicio, e.fecha_fin,
-                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo,
+                e.inscripcion_abierta, e.abre_at, e.cierra_at, e.aforo, e.aforo_por_nivel,
                 e.precio_centimos, e.precio_alumno_centimos, e.precio_externo_centimos,
                 e.cartel_path,
                 t.id AS tipo_id, t.slug AS tipo_slug, t.nombre AS tipo_nombre,

@@ -141,7 +141,7 @@ values
   (
     'ranking-mixto',
     'Ranking Mixto',
-    'Nivel medio · Mixto · Pozo',
+    'Iniciación y nivel medio · Mixto · Pozo',
     'mixto',
     '#0F1B3D',
     '#C6FF3D',
@@ -150,8 +150,8 @@ values
       {"key":"nombre","label":"Nombre","type":"text","required":true},
       {"key":"apellidos","label":"Apellidos","type":"text","required":true},
       {"key":"telefono","label":"Teléfono","type":"tel","required":true},
-      {"key":"nivel","label":"Nivel de juego","type":"select","required":true,
-       "options":["Medio","Medio-alto","Avanzado"]}
+      {"key":"nivel","label":"Nivel","type":"select","required":true,
+       "options":["Iniciación","Medio"]}
     ]'::jsonb,
     '{
       "headline":"Pozo mixto. Te apuntas cuando quieres.",
