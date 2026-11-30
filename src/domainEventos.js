@@ -6,6 +6,7 @@ const { requireAdmin, requireStaff } = require('./authz');
 const { requireUser } = require('./session');
 const { normalizarTelefonoE164 } = require('./telefono');
 const { cartelPublicUrl, uploadCartel, resolveCartel } = require('./storage');
+const { publicBase, enviarTexto, textoEntrada } = require('./mailer');
 
 const ESTADOS_INSCRIPCION = new Set([
   'nuevo',
@@ -443,6 +444,21 @@ function permitirConsultaTelefono(req, res) {
   return true;
 }
 
+function correoInscripcion(raw) {
+  if (raw == null || String(raw).trim() === '') return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s)) {
+    const err = new Error('El correo no es válido');
+    err.status = 400;
+    throw err;
+  }
+  return s;
+}
+
+function ocupaPlaza(estado) {
+  return estado !== 'espera' && estado !== 'rechazado';
+}
+
 function elegirAlumno(lista, nombre, apellidos) {
   if (!lista.length) return null;
   const n = String(nombre || '').trim().toLowerCase();
@@ -463,7 +479,7 @@ function elegirAlumno(lista, nombre, apellidos) {
 async function insertarInscripcion(
   client,
   edicionId,
-  { nombre, apellidos, telefono, nivel, payload, estado },
+  { nombre, apellidos, telefono, nivel, payload, estado, email },
   { forzar = false, requireAbierta = false } = {}
 ) {
   const lock = await client.query(
@@ -500,26 +516,24 @@ async function insertarInscripcion(
     throw err;
   }
   let estadoFinal = estado || 'nuevo';
-  let listaEspera = false;
   if (ed.aforo != null && !forzar && estadoFinal !== 'rechazado') {
     const count = await client.query(
       `SELECT count(*)::int AS n FROM evento_inscripciones
        WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')`,
       [edicionId]
     );
-    if (count.rows[0].n >= ed.aforo) {
-      estadoFinal = 'espera';
-      listaEspera = true;
-    }
+    if (count.rows[0].n >= ed.aforo) estadoFinal = 'espera';
   }
   const alumno = elegirAlumno(alumnos, nombre, apellidos);
   const importe = precioPara(ed, esAlumno);
-  const entrada = listaEspera || estadoFinal === 'rechazado' ? null : nuevoTokenEntrada();
+  const correo = correoInscripcion(email);
+  const enEspera = estadoFinal === 'espera';
+  const entrada = enEspera || estadoFinal === 'rechazado' ? null : nuevoTokenEntrada();
   const inserted = await client.query(
     `INSERT INTO evento_inscripciones
        (edicion_id, nombre, apellidos, telefono_e164, nivel, payload, estado,
-        alumno_id, importe_previsto_centimos, entrada_token)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        alumno_id, importe_previsto_centimos, entrada_token, email, espera_desde)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
      RETURNING *`,
     [
       edicionId,
@@ -532,12 +546,89 @@ async function insertarInscripcion(
       alumno?.id || null,
       importe,
       entrada,
+      correo,
+      enEspera ? new Date().toISOString() : null,
     ]
   );
-  return { row: inserted.rows[0], listaEspera };
+  return { row: inserted.rows[0], listaEspera: enEspera };
 }
 
-async function promoverEspera(client, edicionId) {
+async function avisarEntradas(edicionId, filas) {
+  const lista = (filas || []).filter(fila => fila && fila.entrada_token);
+  if (!lista.length || !edicionId) return;
+  let evento = 'V3 Sports';
+  try {
+    const { rows } = await query(
+      `SELECT nombre FROM evento_ediciones WHERE id = $1`,
+      [edicionId]
+    );
+    if (rows[0]?.nombre) {
+      evento = String(rows[0].nombre).replace(/[\r\n]+/g, ' ').slice(0, 120);
+    }
+  } catch (error) {
+    console.error('[correo] evento', error.message);
+  }
+  for (const fila of lista) {
+    const quien = `${fila.nombre || ''} ${fila.apellidos || ''}`.trim();
+    if (!fila.email) {
+      await registrarBitacora(
+        null,
+        edicionId,
+        'inscripcion',
+        `${quien} tiene plaza y no hay correo: hay que pasar el enlace a mano`,
+        { inscripcion_id: fila.id },
+        {}
+      );
+      continue;
+    }
+    const url = `${publicBase()}/e/${fila.entrada_token}`;
+    try {
+      const enviado = await enviarTexto({
+        to: fila.email,
+        subject: evento,
+        text: textoEntrada({
+          nombre: fila.nombre,
+          evento,
+          url,
+          oferta: fila.oferta === 'pendiente',
+        }),
+      });
+      await registrarBitacora(
+        null,
+        edicionId,
+        'inscripcion',
+        enviado.sent
+          ? `Correo de la entrada enviado a ${quien}`
+          : `No se pudo enviar el correo de la entrada a ${quien}`,
+        { inscripcion_id: fila.id, oferta: fila.oferta || null },
+        {}
+      );
+    } catch (error) {
+      console.error('[correo] envio', error && error.code ? error.code : 'error');
+      await registrarBitacora(
+        null,
+        edicionId,
+        'inscripcion',
+        `No se pudo enviar el correo de la entrada a ${quien}`,
+        { inscripcion_id: fila.id },
+        {}
+      );
+    }
+  }
+}
+
+async function ofrecerPlazas(client, edicionId) {
+  const ofrecidas = [];
+  for (;;) {
+    const una = await ofrecerUnaPlaza(client, edicionId);
+    if (!una) break;
+    ofrecidas.push(una);
+    if (ofrecidas.length >= 200) break;
+  }
+  return ofrecidas;
+}
+
+async function ofrecerUnaPlaza(client, edicionId) {
   const ed = await client.query(
     `SELECT id, aforo, cierra_at
      FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
@@ -557,7 +648,7 @@ async function promoverEspera(client, edicionId) {
   const espera = await client.query(
     `SELECT id FROM evento_inscripciones
      WHERE edicion_id = $1 AND estado = 'espera'
-     ORDER BY created_at ASC
+     ORDER BY espera_desde ASC NULLS LAST, created_at ASC
      LIMIT 1
      FOR UPDATE`,
     [edicionId]
@@ -566,12 +657,77 @@ async function promoverEspera(client, edicionId) {
   const token = nuevoTokenEntrada();
   const updated = await client.query(
     `UPDATE evento_inscripciones
-     SET estado = 'nuevo', entrada_token = $2, updated_at = now()
-     WHERE id = $1
+     SET estado = 'nuevo', oferta = 'pendiente', entrada_token = $2,
+         espera_desde = NULL, updated_at = now()
+     WHERE id = $1 AND estado = 'espera'
      RETURNING *`,
     [espera.rows[0].id, token]
   );
   return updated.rows[0] || null;
+}
+
+async function resolverOferta(client, { id, token, decision }) {
+  const prev = await client.query(
+    `SELECT * FROM evento_inscripciones
+     WHERE ${id ? 'id = $1' : 'entrada_token = $1'}
+     FOR UPDATE`,
+    [id || token]
+  );
+  const antes = prev.rows[0];
+  if (!antes || antes.estado === 'rechazado' || antes.estado === 'espera') {
+    const err = new Error('Esta entrada no es válida');
+    err.status = 404;
+    throw err;
+  }
+  if (antes.oferta !== 'pendiente') {
+    const err = new Error('Esta plaza ya está contestada');
+    err.status = 409;
+    throw err;
+  }
+  if (decision === 'acepta') {
+    const updated = await client.query(
+      `UPDATE evento_inscripciones
+       SET oferta = 'aceptada', updated_at = now()
+       WHERE id = $1
+       RETURNING *`,
+      [antes.id]
+    );
+    return { row: updated.rows[0], ofrecidas: [] };
+  }
+  const updated = await client.query(
+    `UPDATE evento_inscripciones
+     SET estado = 'rechazado', oferta = 'rechazada', entrada_token = NULL, updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [antes.id]
+  );
+  const ofrecidas = await ofrecerPlazas(client, antes.edicion_id);
+  return { row: updated.rows[0], ofrecidas };
+}
+
+async function anotarRespuesta(resultado, req) {
+  const row = resultado.row;
+  const acepta = row.oferta === 'aceptada';
+  await registrarBitacora(
+    null,
+    row.edicion_id,
+    'estado',
+    `${row.nombre} ${row.apellidos} ${acepta ? 'acepta la plaza' : 'rechaza la plaza'}`,
+    { inscripcion_id: row.id, oferta: row.oferta },
+    req
+  );
+  for (const persona of resultado.ofrecidas) {
+    await registrarBitacora(
+      null,
+      persona.edicion_id,
+      'inscripcion',
+      `${persona.nombre} ${persona.apellidos} pasa de la lista de espera: plaza reservada, sin contestar`,
+      { inscripcion_id: persona.id },
+      req
+    );
+  }
+  await avisarEntradas(row.edicion_id, resultado.ofrecidas);
+  return row;
 }
 
 async function asegurarEntrada(client, ins) {
@@ -934,6 +1090,34 @@ function mountDomainEventos(app) {
         params
       );
       if (!rows[0]) return res.status(404).json({ error: 'Edición no encontrada' });
+      if (body.aforo !== undefined) {
+        try {
+          const ofrecidas = await withClient(async client => {
+            await client.query('BEGIN');
+            try {
+              const list = await ofrecerPlazas(client, id);
+              await client.query('COMMIT');
+              return list;
+            } catch (error) {
+              await client.query('ROLLBACK');
+              throw error;
+            }
+          });
+          for (const persona of ofrecidas) {
+            await registrarBitacora(
+              null,
+              id,
+              'inscripcion',
+              `${persona.nombre} ${persona.apellidos} pasa de la lista de espera: plaza reservada, sin contestar`,
+              { inscripcion_id: persona.id },
+              req
+            );
+          }
+          await avisarEntradas(id, ofrecidas);
+        } catch (error) {
+          console.error('[eventos] ofrecer tras aforo', error.message);
+        }
+      }
       res.json({ data: rows[0] });
     } catch (error) {
       console.error('[eventos] patch edicion', error);
@@ -1021,7 +1205,7 @@ function mountDomainEventos(app) {
             const result = await insertarInscripcion(
               client,
               edicionId,
-              { nombre, apellidos, telefono, nivel, payload, estado },
+              { nombre, apellidos, telefono, nivel, payload, estado, email: body.email },
               { forzar }
             );
             await client.query('COMMIT');
@@ -1040,6 +1224,7 @@ function mountDomainEventos(app) {
           { inscripcion_id: row.id, estado: row.estado },
           req
         );
+        if (row.entrada_token) await avisarEntradas(edicionId, [row]);
 
         res.status(201).json({ data: row, lista_espera: listaEspera });
       } catch (error) {
@@ -1072,6 +1257,7 @@ function mountDomainEventos(app) {
           existentes.rows.map(r => `${r.n}|${r.a}|${r.t}`)
         );
         const resumen = { creados: 0, espera: 0, duplicados: 0, errores: [] };
+        const conEntrada = [];
 
         for (let i = 0; i < filas.length; i++) {
           const f = filas[i] || {};
@@ -1088,7 +1274,7 @@ function mountDomainEventos(app) {
             continue;
           }
           try {
-            const { listaEspera } = await withClient(async client => {
+            const { listaEspera, row } = await withClient(async client => {
               await client.query('BEGIN');
               try {
                 const r = await insertarInscripcion(client, edicionId, {
@@ -1096,6 +1282,7 @@ function mountDomainEventos(app) {
                   apellidos,
                   telefono,
                   nivel: f.nivel ? String(f.nivel).trim() : null,
+                  email: f.email,
                   payload: {},
                   estado: 'confirmado',
                 });
@@ -1108,7 +1295,10 @@ function mountDomainEventos(app) {
             });
             claves.add(clave);
             if (listaEspera) resumen.espera++;
-            else resumen.creados++;
+            else {
+              resumen.creados++;
+              if (row?.entrada_token) conEntrada.push(row);
+            }
           } catch (error) {
             resumen.errores.push({ fila: i + 1, error: error.message });
           }
@@ -1122,6 +1312,7 @@ function mountDomainEventos(app) {
           resumen,
           req
         );
+        await avisarEntradas(edicionId, conEntrada);
         res.json({ data: resumen });
       } catch (error) {
         console.error('[eventos] import inscripciones', error);
@@ -1144,24 +1335,49 @@ function mountDomainEventos(app) {
         const resultado = await withClient(async client => {
           await client.query('BEGIN');
           try {
-            const updated = await client.query(
-              `UPDATE evento_inscripciones
-               SET estado = $2, updated_at = now()
-               WHERE id = $1
-               RETURNING *`,
-              [id, estado]
+            const prev = await client.query(
+              `SELECT * FROM evento_inscripciones WHERE id = $1 FOR UPDATE`,
+              [id]
             );
-            let ins = updated.rows[0];
-            if (!ins) {
+            const antes = prev.rows[0];
+            if (!antes) {
               const err = new Error('Inscripción no encontrada');
               err.status = 404;
               throw err;
             }
-            ins = await asegurarEntrada(client, ins);
-            let promovida = null;
-            if (estado === 'rechazado') {
-              promovida = await promoverEspera(client, ins.edicion_id);
+            const salia = ocupaPlaza(antes.estado);
+            const entra = ocupaPlaza(estado);
+            let ins;
+            if (!entra) {
+              const oferta =
+                estado === 'rechazado' && antes.oferta === 'pendiente' ? 'rechazada' : null;
+              const updated = await client.query(
+                `UPDATE evento_inscripciones
+                 SET estado = $2,
+                     entrada_token = NULL,
+                     oferta = $3,
+                     espera_desde = CASE WHEN $2 = 'espera' THEN now() ELSE espera_desde END,
+                     updated_at = now()
+                 WHERE id = $1
+                 RETURNING *`,
+                [id, estado, oferta]
+              );
+              ins = updated.rows[0];
+            } else {
+              const updated = await client.query(
+                `UPDATE evento_inscripciones
+                 SET estado = $2,
+                     oferta = CASE WHEN oferta = 'pendiente' THEN 'aceptada' ELSE oferta END,
+                     updated_at = now()
+                 WHERE id = $1
+                 RETURNING *`,
+                [id, estado]
+              );
+              ins = await asegurarEntrada(client, updated.rows[0]);
             }
+            const ofrecidas = salia && !entra ? await ofrecerPlazas(client, ins.edicion_id) : [];
+            const ganoEntrada =
+              !antes.entrada_token && ins.entrada_token && ins.oferta !== 'pendiente';
             if (estado === 'pagado') {
               const exists = await client.query(
                 `SELECT id FROM evento_movimientos
@@ -1200,10 +1416,14 @@ function mountDomainEventos(app) {
                 [id, ins.edicion_id]
               );
               await client.query('COMMIT');
-              return { row: conImporte.rows[0], promovida };
+              return {
+                row: conImporte.rows[0],
+                ofrecidas,
+                avisar: ganoEntrada ? [conImporte.rows[0]] : [],
+              };
             }
             await client.query('COMMIT');
-            return { row: ins, promovida };
+            return { row: ins, ofrecidas, avisar: ganoEntrada ? [ins] : [] };
           } catch (error) {
             await client.query('ROLLBACK');
             throw error;
@@ -1218,16 +1438,20 @@ function mountDomainEventos(app) {
           { inscripcion_id: row.id, estado },
           req
         );
-        if (resultado.promovida) {
+        for (const persona of resultado.ofrecidas) {
           await registrarBitacora(
             null,
-            resultado.promovida.edicion_id,
+            persona.edicion_id,
             'inscripcion',
-            `${resultado.promovida.nombre} ${resultado.promovida.apellidos} pasa de la lista de espera a tener plaza`,
-            { inscripcion_id: resultado.promovida.id },
+            `${persona.nombre} ${persona.apellidos} pasa de la lista de espera: plaza reservada, sin contestar`,
+            { inscripcion_id: persona.id },
             req
           );
         }
+        await avisarEntradas(row.edicion_id, [
+          ...resultado.avisar,
+          ...resultado.ofrecidas,
+        ]);
         res.json({ data: row });
       } catch (error) {
         console.error('[eventos] patch inscripcion', error);
@@ -1817,6 +2041,7 @@ function mountDomainEventos(app) {
                    importe_pagado_centimos = $2,
                    metodo_pago = $3,
                    pagado_at = coalesce(pagado_at, now()),
+                   oferta = CASE WHEN oferta = 'pendiente' THEN 'aceptada' ELSE oferta END,
                    updated_at = now()
                WHERE id = $1`,
               [id, importe, metodo]
@@ -2737,6 +2962,12 @@ function mountDomainEventos(app) {
       const nombre = textoCorto(body.nombre, 80, 'El nombre');
       const apellidos = textoCorto(body.apellidos, 120, 'Los apellidos');
       const telefono = normalizarTelefonoE164(body.telefono || body.telefono_e164);
+      let email = null;
+      try {
+        email = correoInscripcion(body.email);
+      } catch (error) {
+        return res.status(400).json({ error: error.message });
+      }
       const nivelCampo = schemaNivel(edicion.form_schema);
       const nivel = body.nivel == null || body.nivel === ''
         ? ''
@@ -2798,7 +3029,7 @@ function mountDomainEventos(app) {
           const result = await insertarInscripcion(
             client,
             edicionId,
-            { nombre, apellidos, telefono, nivel, payload, estado: 'nuevo' },
+            { nombre, apellidos, telefono, nivel, payload, estado: 'nuevo', email },
             { requireAbierta: true }
           );
           await registrarActa(req, {
@@ -2825,6 +3056,7 @@ function mountDomainEventos(app) {
         { inscripcion_id: row.id },
         {}
       );
+      if (row.entrada_token) await avisarEntradas(edicionId, [row]);
 
       res.status(201).json({
         data: {
@@ -2854,7 +3086,7 @@ function mountDomainEventos(app) {
         return res.status(404).json({ error: 'Esta entrada no es válida' });
       }
       const { rows } = await query(
-        `SELECT i.nombre, i.apellidos, i.estado, i.entrada_usada_at, i.alumno_id,
+        `SELECT i.nombre, i.apellidos, i.estado, i.entrada_usada_at, i.alumno_id, i.oferta,
                 e.nombre AS evento, e.fecha_inicio
          FROM evento_inscripciones i
          JOIN evento_ediciones e ON e.id = i.edicion_id
@@ -2874,6 +3106,7 @@ function mountDomainEventos(app) {
           alumno: Boolean(row.alumno_id),
           usada: Boolean(row.entrada_usada_at),
           usada_at: row.entrada_usada_at,
+          oferta: row.oferta || null,
         },
       });
     } catch (error) {
@@ -2881,6 +3114,82 @@ function mountDomainEventos(app) {
       res.status(500).json({ error: 'No se pudo cargar la entrada' });
     }
   });
+
+  app.post('/api/public/entradas/:token/respuesta', async (req, res) => {
+    try {
+      const token = String(req.params.token || '');
+      const decision = String(req.body?.decision || '');
+      if (!esTokenEntrada(token)) {
+        return res.status(404).json({ error: 'Esta entrada no es válida' });
+      }
+      if (decision !== 'acepta' && decision !== 'rechaza') {
+        return res.status(400).json({ error: 'La respuesta tiene que ser acepta o rechaza' });
+      }
+      const resultado = await withClient(async client => {
+        await client.query('BEGIN');
+        try {
+          const r = await resolverOferta(client, { token, decision });
+          await client.query('COMMIT');
+          return r;
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        }
+      });
+      const row = await anotarRespuesta(resultado, {});
+      const ed = await query(
+        `SELECT nombre FROM evento_ediciones WHERE id = $1`,
+        [row.edicion_id]
+      );
+      res.json({
+        data: {
+          decision,
+          nombre: row.nombre,
+          apellidos: row.apellidos,
+          evento: ed.rows[0]?.nombre || '',
+        },
+      });
+    } catch (error) {
+      console.error('[eventos] respuesta publica', error);
+      res.status(error.status || 500).json({
+        error: error.status ? error.message : 'No se pudo registrar la respuesta',
+      });
+    }
+  });
+
+  app.post(
+    '/api/eventos/inscripciones/:id/respuesta',
+    requireUser,
+    requireStaff,
+    async (req, res) => {
+      try {
+        const id = String(req.params.id || '');
+        const decision = String(req.body?.decision || '');
+        if (!esUuid(id)) return res.status(404).json({ error: 'Inscripción no encontrada' });
+        if (decision !== 'acepta' && decision !== 'rechaza') {
+          return res.status(400).json({ error: 'La respuesta tiene que ser acepta o rechaza' });
+        }
+        const resultado = await withClient(async client => {
+          await client.query('BEGIN');
+          try {
+            const r = await resolverOferta(client, { id, decision });
+            await client.query('COMMIT');
+            return r;
+          } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+          }
+        });
+        const row = await anotarRespuesta(resultado, req);
+        res.json({ data: row });
+      } catch (error) {
+        console.error('[eventos] respuesta staff', error);
+        res.status(error.status || 500).json({
+          error: error.status ? error.message : 'No se pudo registrar la respuesta',
+        });
+      }
+    }
+  );
 
   app.post('/api/eventos/entradas/canjear', requireUser, requireStaff, async (req, res) => {
     try {
@@ -2907,7 +3216,8 @@ function mountDomainEventos(app) {
       }
       const upd = await query(
         `UPDATE evento_inscripciones
-         SET entrada_usada_at = now()
+         SET entrada_usada_at = now(),
+             oferta = CASE WHEN oferta = 'pendiente' THEN 'aceptada' ELSE oferta END
          WHERE id = $1 AND entrada_usada_at IS NULL
          RETURNING entrada_usada_at`,
         [ins.id]
@@ -3082,4 +3392,4 @@ function mountDomainEventos(app) {
   });
 }
 
-module.exports = { mountDomainEventos };
+module.exports = { mountDomainEventos, normalizeConfig };

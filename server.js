@@ -21,6 +21,7 @@ const { mountDomainPagos } = require('./src/domainPagos');
 const { mountDomainAsistencias } = require('./src/domainAsistencias');
 const { mountDomainDashboard } = require('./src/domainDashboard');
 const { mountDomainLegal } = require('./src/domainLegal');
+const { mountDomainCampanas } = require('./src/domainCampanas');
 const { profesorPuede } = require('./src/authz');
 const { resolveProfesorScope, scopePlanForProfesor } = require('./src/profesorScope');
 const { query } = require('./src/db');
@@ -151,6 +152,7 @@ mountDomainPagos(app);
 mountDomainAsistencias(app);
 mountDomainDashboard(app);
 mountDomainLegal(app);
+mountDomainCampanas(app);
 mountStorage(app);
 
 app.post(
