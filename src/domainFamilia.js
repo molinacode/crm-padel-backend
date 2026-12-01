@@ -655,7 +655,7 @@ async function telefonoDeAlumno(alumnoId) {
 
 async function estadoEnlacesTelefono(telefonoE164) {
   const { rows } = await query(
-    `SELECT tipo, notified_at, expires_at
+    `SELECT tipo, token, notified_at, expires_at
      FROM public.familia_enlaces
      WHERE telefono_e164 = $1
        AND revoked_at IS NULL
@@ -663,14 +663,15 @@ async function estadoEnlacesTelefono(telefonoE164) {
     [telefonoE164]
   );
   const base = {
-    horario: { generado: false, notificado: false },
-    pago: { generado: false, notificado: false },
+    horario: { generado: false, notificado: false, url: null },
+    pago: { generado: false, notificado: false, url: null },
   };
   for (const row of rows) {
     if (!TIPOS_ENLACE.has(row.tipo)) continue;
     base[row.tipo] = {
       generado: true,
       notificado: Boolean(row.notified_at),
+      url: enlaceUrl(row.token, row.tipo),
     };
   }
   return base;

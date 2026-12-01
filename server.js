@@ -22,6 +22,7 @@ const { mountDomainAsistencias } = require('./src/domainAsistencias');
 const { mountDomainDashboard } = require('./src/domainDashboard');
 const { mountDomainLegal } = require('./src/domainLegal');
 const { mountDomainCampanas } = require('./src/domainCampanas');
+const { mountDomainCarnet } = require('./src/domainCarnet');
 const { profesorPuede } = require('./src/authz');
 const { resolveProfesorScope, scopePlanForProfesor } = require('./src/profesorScope');
 const { query } = require('./src/db');
@@ -60,7 +61,9 @@ app.use((req, res, next) => {
     req.path.startsWith('/v/') ||
     req.path.startsWith('/r/') ||
     req.path.startsWith('/e/') ||
+    req.path.startsWith('/c/') ||
     req.path.startsWith('/api/familia') ||
+    req.path.startsWith('/api/public/carnets') ||
     req.path.startsWith('/api/public/votaciones') ||
     req.path.startsWith('/api/public/entradas') ||
     req.path.startsWith('/api/legal')
@@ -153,6 +156,7 @@ mountDomainAsistencias(app);
 mountDomainDashboard(app);
 mountDomainLegal(app);
 mountDomainCampanas(app);
+mountDomainCarnet(app);
 mountStorage(app);
 
 app.post(
