@@ -32,6 +32,17 @@ function parsePrecioCentimos(raw) {
   return Math.round(n);
 }
 
+function leerTope(value, nombre) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) {
+    const err = new Error(`${nombre} tiene que ser un entero mayor que cero`);
+    err.status = 400;
+    throw err;
+  }
+  return n;
+}
+
 function normalizeLinea(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const concepto = String(raw.concepto || '').trim();
@@ -202,7 +213,20 @@ async function listEdicionesAdmin() {
             (SELECT coalesce(sum(i.importe_pagado_centimos),0)::int FROM evento_inscripciones i
               WHERE i.edicion_id = e.id) AS cobrado_centimos,
             (SELECT count(*)::int FROM evento_inscripciones i
-              WHERE i.edicion_id = e.id AND i.estado = 'nuevo') AS inscritos_nuevos
+              WHERE i.edicion_id = e.id AND i.estado = 'nuevo') AS inscritos_nuevos,
+            (SELECT coalesce(json_agg(json_build_object(
+                      'nivel', s.nivel, 'plazas', s.plazas, 'espera', s.espera
+                    ) ORDER BY s.nivel), '[]'::json)
+               FROM (
+                 SELECT i.nivel,
+                        count(*) FILTER (
+                          WHERE i.estado NOT IN ('rechazado','espera')
+                        )::int AS plazas,
+                        count(*) FILTER (WHERE i.estado = 'espera')::int AS espera
+                 FROM evento_inscripciones i
+                 WHERE i.edicion_id = e.id AND coalesce(i.nivel, '') <> ''
+                 GROUP BY i.nivel
+               ) s) AS por_nivel
      FROM evento_ediciones e
      JOIN evento_tipos t ON t.id = e.tipo_id
      ORDER BY e.fecha_inicio DESC NULLS LAST, e.created_at DESC`
@@ -502,7 +526,7 @@ async function insertarInscripcion(
   { forzar = false, requireAbierta = false } = {}
 ) {
   const lock = await client.query(
-    `SELECT id, aforo, aforo_por_nivel, inscripcion_abierta, abre_at, cierra_at,
+    `SELECT id, aforo, aforo_por_nivel, espera_por_nivel, inscripcion_abierta, abre_at, cierra_at,
             precio_centimos, precio_alumno_centimos, precio_externo_centimos
      FROM evento_ediciones WHERE id = $1 FOR UPDATE`,
     [edicionId]
@@ -535,33 +559,42 @@ async function insertarInscripcion(
     throw err;
   }
   let estadoFinal = estado || 'nuevo';
-  if (ed.aforo != null && !forzar && estadoFinal !== 'rechazado') {
-    const count = await client.query(
-      `SELECT count(*)::int AS n FROM evento_inscripciones
-       WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')`,
-      [edicionId]
-    );
-    if (count.rows[0].n >= ed.aforo) estadoFinal = 'espera';
-  }
-  if (
-    ed.aforo_por_nivel != null &&
-    nivel &&
-    estadoFinal !== 'espera' &&
-    estadoFinal !== 'rechazado' &&
-    !forzar
-  ) {
-    const porNivel = await client.query(
-      `SELECT count(*)::int AS n FROM evento_inscripciones
-       WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')
-         AND lower(nivel) = lower($2)`,
-      [edicionId, nivel]
-    );
-    if (porNivel.rows[0].n >= ed.aforo_por_nivel) {
-      const err = new Error(
-        `El nivel ${nivel} ya tiene las ${ed.aforo_por_nivel} plazas`
+  if (!forzar && estadoFinal !== 'rechazado' && estadoFinal !== 'espera') {
+    let aEspera = false;
+    if (ed.aforo != null) {
+      const count = await client.query(
+        `SELECT count(*)::int AS n FROM evento_inscripciones
+         WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')`,
+        [edicionId]
       );
-      err.status = 409;
-      throw err;
+      if (count.rows[0].n >= ed.aforo) aEspera = true;
+    }
+    if (ed.aforo_por_nivel != null && nivel) {
+      const porNivel = await client.query(
+        `SELECT count(*)::int AS n FROM evento_inscripciones
+         WHERE edicion_id = $1 AND estado NOT IN ('rechazado','espera')
+           AND lower(nivel) = lower($2)`,
+        [edicionId, nivel]
+      );
+      if (porNivel.rows[0].n >= ed.aforo_por_nivel) aEspera = true;
+    }
+    if (aEspera) {
+      if (ed.espera_por_nivel != null && nivel) {
+        const esperaN = await client.query(
+          `SELECT count(*)::int AS n FROM evento_inscripciones
+           WHERE edicion_id = $1 AND estado = 'espera'
+             AND lower(nivel) = lower($2)`,
+          [edicionId, nivel]
+        );
+        if (esperaN.rows[0].n >= ed.espera_por_nivel) {
+          const err = new Error(
+            `La lista de espera de ${nivel} ya tiene las ${ed.espera_por_nivel} plazas`
+          );
+          err.status = 409;
+          throw err;
+        }
+      }
+      estadoFinal = 'espera';
     }
   }
   const alumno = elegirAlumno(alumnos, nombre, apellidos);
@@ -1028,9 +1061,10 @@ function mountDomainEventos(app) {
       const { rows } = await query(
         `INSERT INTO evento_ediciones (
            tipo_id, nombre, temporada, fecha_inicio, fecha_fin,
-           publicado, inscripcion_abierta, aforo, precio_centimos, notas,
+           publicado, inscripcion_abierta, aforo, aforo_por_nivel, espera_por_nivel,
+           precio_centimos, notas,
            precio_alumno_centimos, precio_externo_centimos, abre_at, cierra_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          RETURNING *`,
         [
           tipoId,
@@ -1041,6 +1075,8 @@ function mountDomainEventos(app) {
           parseBool(body.publicado, false),
           parseBool(body.inscripcion_abierta, false),
           body.aforo != null && body.aforo !== '' ? Number(body.aforo) : null,
+          leerTope(body.aforo_por_nivel, 'Las plazas por nivel'),
+          leerTope(body.espera_por_nivel, 'La espera por nivel'),
           parsePrecioCentimos(
             body.precio_centimos ??
               (body.precio_euros != null ? Number(body.precio_euros) * 100 : null)
@@ -1065,7 +1101,7 @@ function mountDomainEventos(app) {
       res.status(201).json({ data: rows[0] });
     } catch (error) {
       console.error('[eventos] crear edicion', error);
-      res.status(error.code === '23503' ? 400 : 500).json({
+      res.status(error.status || (error.code === '23503' ? 400 : 500)).json({
         error: error.message || 'Error',
       });
     }
@@ -1094,6 +1130,12 @@ function mountDomainEventos(app) {
       }
       if (body.aforo !== undefined) {
         set('aforo', body.aforo === '' || body.aforo == null ? null : Number(body.aforo));
+      }
+      if (body.aforo_por_nivel !== undefined) {
+        set('aforo_por_nivel', leerTope(body.aforo_por_nivel, 'Las plazas por nivel'));
+      }
+      if (body.espera_por_nivel !== undefined) {
+        set('espera_por_nivel', leerTope(body.espera_por_nivel, 'La espera por nivel'));
       }
       if (body.precio_centimos !== undefined || body.precio_euros !== undefined) {
         set(
@@ -1143,7 +1185,7 @@ function mountDomainEventos(app) {
         params
       );
       if (!rows[0]) return res.status(404).json({ error: 'Edición no encontrada' });
-      if (body.aforo !== undefined) {
+      if (body.aforo !== undefined || body.aforo_por_nivel !== undefined) {
         try {
           const ofrecidas = await withClient(async client => {
             await client.query('BEGIN');
@@ -1174,7 +1216,7 @@ function mountDomainEventos(app) {
       res.json({ data: rows[0] });
     } catch (error) {
       console.error('[eventos] patch edicion', error);
-      res.status(500).json({ error: error.message || 'Error' });
+      res.status(error.status || 500).json({ error: error.message || 'Error' });
     }
   });
 
